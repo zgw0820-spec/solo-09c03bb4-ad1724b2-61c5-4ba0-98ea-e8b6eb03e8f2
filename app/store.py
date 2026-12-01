@@ -9,7 +9,14 @@ Invariants enforced here (and covered by tests):
   per-rank sample list.
 * Any acknowledgement carrying a stale ``generation`` (i.e. from a process
   group that was replaced by a switch) is rejected and leaves progress
-  untouched.
+  untouched.  A stale ``round_no`` or ``process_count`` is rejected the same
+  way, so a plan built for an older group/round can never advance a newer one.
+* Run metadata and round data that form one API payload are read from a single
+  SQLite snapshot (:meth:`Store.get_state`), so a concurrent switch or round
+  change cannot be half-mixed into a response.
+* Unconfirmed progress is preserved by a switch; a round only advances when
+  every step is confirmed, and the next permutation is generated outside the
+  write transaction so slow generation never blocks switching.
 """
 
 from __future__ import annotations
@@ -95,6 +102,18 @@ class RoundRow:
     confirmed_steps: int
 
 
+@dataclass
+class RunState:
+    """A run row and one round row read from the same committed snapshot."""
+
+    run: RunRow
+    round: RoundRow
+
+    @property
+    def round_no(self) -> int:
+        return self.round.round_no
+
+
 def _seed_text(seed: int | str) -> str:
     return str(seed)
 
@@ -144,8 +163,23 @@ class Store:
 
     @contextmanager
     def read(self):
+        """One committed snapshot for every query in the block.
+
+        ``BEGIN``/``COMMIT`` keeps the run row and the round row of the same
+        payload from straddling a concurrent switch or round change (WAL gives
+        snapshot isolation), and the block never holds a write lock, so slow
+        plan materialisation cannot block writers.
+        """
         with self._lock:
-            yield self._connection()
+            conn = self._connection()
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            else:
+                conn.execute("COMMIT")
 
     # ------------------------------------------------------------------ reads
     def _run(self, conn, run_id: str) -> RunRow:
@@ -165,6 +199,11 @@ class Store:
             )
         return RoundRow(**dict(row))
 
+    def _state(self, conn, run_id: str) -> RunState:
+        """Run row + current round row from one connection (caller owns it)."""
+        run = self._run(conn, run_id)
+        return RunState(run=run, round=self._round(conn, run_id, run.current_round))
+
     def get_run(self, run_id: str) -> RunRow:
         with self.read() as conn:
             return self._run(conn, run_id)
@@ -174,12 +213,37 @@ class Store:
             run = self._run(conn, run_id)
             return self._round(conn, run_id, run.current_round if round_no is None else round_no)
 
+    def get_state(self, run_id: str, round_no: int | None = None) -> RunState:
+        """Read the run row and its round in one connection / snapshot.
+
+        Every field of a caller-visible plan (round, generation, process count,
+        confirmed steps, order) must come from this single read, otherwise a
+        concurrent switch or round change can be mixed into one payload.
+        """
+        with self.read() as conn:
+            run = self._run(conn, run_id)
+            if round_no is not None and round_no != run.current_round:
+                raise StoreError(
+                    f"round {round_no} is not current (current is {run.current_round})",
+                    409,
+                    "stale_round",
+                )
+            return RunState(run=run, round=self._round(conn, run_id, run.current_round))
+
     def list_runs(self) -> list[RunRow]:
         with self.read() as conn:
             rows = conn.execute(
                 "SELECT * FROM runs ORDER BY created_at DESC"
             ).fetchall()
             return [RunRow(**dict(r)) for r in rows]
+
+    def list_states(self) -> list[RunState]:
+        """Every run together with its current round, from one snapshot."""
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC"
+            ).fetchall()
+            return [self._state(conn, r["id"]) for r in rows]
 
     def order(self, run_id: str, round_no: int | None = None) -> list[int]:
         return engine.decode_order(self.get_round(run_id, round_no).order_blob)
@@ -204,6 +268,12 @@ class Store:
         process_count: int,
         run_id: str | None = None,
     ) -> RunRow:
+        """Create a round and persist its order.
+
+        Validation and the (potentially slow) permutation generation happen
+        before ``BEGIN IMMEDIATE``, so creating a large run never holds the
+        write lock needed by a concurrent switch or round change.
+        """
         if total_samples < 1:
             raise StoreError("total_samples must be >= 1", 422, "invalid_request")
         if global_batch < 1:
@@ -236,15 +306,29 @@ class Store:
         return self.get_run(run_id)
 
     def switch_process_count(
-        self, run_id: str, process_count: int, expected_generation: int
+        self,
+        run_id: str,
+        process_count: int,
+        expected_generation: int,
+        expected_round: int | None = None,
     ) -> RunRow:
         """Rotate to a new process group.
 
         The round order is untouched: the same slots are re-cut into a new
         number of equal shards.  Unconfirmed progress is preserved.
+
+        ``expected_round`` (when supplied) rejects a switch planned against a
+        round that has since been replaced, so a late switch cannot rotate the
+        generation of a newer round.
         """
         with self.txn() as conn:
             run = self._run(conn, run_id)
+            if expected_round is not None and expected_round != run.current_round:
+                raise StoreError(
+                    f"stale round {expected_round}; current is {run.current_round}",
+                    409,
+                    "stale_round",
+                )
             if run.generation != expected_generation:
                 raise StoreError(
                     f"stale generation {expected_generation}; current is {run.generation}",
@@ -264,10 +348,47 @@ class Store:
             )
         return self.get_run(run_id)
 
-    def start_next_round(self, run_id: str) -> RunRow:
-        """Begin a fresh round once every step of the current one is confirmed."""
+    def start_next_round(
+        self,
+        run_id: str,
+        expected_generation: int | None = None,
+        expected_round: int | None = None,
+    ) -> RunRow:
+        """Begin a fresh round once every step of the current one is confirmed.
+
+        The new permutation is computed *before* the write transaction and the
+        completeness check it depends on is repeated inside it, so generating
+        a large order never blocks a concurrent switch.
+        """
+        # Optimistic pre-read: the seed only depends on immutable run fields,
+        # so the result is valid whatever commits in the meantime.
+        run = self.get_run(run_id)
+        if expected_round is not None and expected_round != run.current_round:
+            raise StoreError(
+                f"stale round {expected_round}; current is {run.current_round}",
+                409,
+                "stale_round",
+            )
+        next_no = run.current_round + 1
+        derived = engine.round_seed(_seed_value(run.seed), next_no)
+        order = engine.generate_order(run.total_samples, derived)
+        blob = engine.encode_order(order)
+        digest = engine.order_digest(blob)
+
         with self.txn() as conn:
             run = self._run(conn, run_id)
+            if expected_round is not None and expected_round != run.current_round:
+                raise StoreError(
+                    f"stale round {expected_round}; current is {run.current_round}",
+                    409,
+                    "stale_round",
+                )
+            if expected_generation is not None and expected_generation != run.generation:
+                raise StoreError(
+                    f"stale generation {expected_generation}; current is {run.generation}",
+                    409,
+                    "stale_generation",
+                )
             rnd = self._round(conn, run_id, run.current_round)
             steps = engine.steps_for(rnd.total_samples, rnd.global_batch)
             if rnd.confirmed_steps < steps:
@@ -277,10 +398,10 @@ class Store:
                     409,
                     "round_incomplete",
                 )
-            next_no = run.current_round + 1
-            derived = engine.round_seed(_seed_value(run.seed), next_no)
-            order = engine.generate_order(run.total_samples, derived)
-            blob = engine.encode_order(order)
+            if run.current_round + 1 != next_no:
+                raise StoreError(
+                    f"round already advanced to {run.current_round}", 409, "stale_round"
+                )
             conn.execute(
                 "INSERT INTO rounds (run_id,round_no,seed,total_samples,global_batch,"
                 "order_blob,order_digest,confirmed_steps) VALUES (?,?,?,?,?,?,?,0)",
@@ -291,7 +412,7 @@ class Store:
                     run.total_samples,
                     run.global_batch,
                     blob,
-                    engine.order_digest(blob),
+                    digest,
                 ),
             )
             conn.execute(
@@ -306,18 +427,33 @@ class Store:
         run_id: str,
         generation: int,
         process_count: int,
-        round_no: int,
+        round_no: int | None,
         step: int,
         rank: int,
         samples: list | None,
     ) -> dict:
         """Record one rank's acknowledgement for one whole step.
 
-        Advancing ``confirmed_steps`` happens only inside the same transaction,
-        and only after every rank of the current generation has acked.
+        Everything is validated against the run/round rows read inside the
+        same write transaction, so a confirmation planned against an earlier
+        generation, process count or round is rejected instead of being
+        re-cut against the newer state.  Advancing ``confirmed_steps`` happens
+        only in this transaction, after every rank has acked.
+
+        ``round_no`` may be omitted only for clients that predate it; the
+        transaction then assumes the current round.  A plan built by the UI
+        always pins it.
         """
         with self.txn() as conn:
             run = self._run(conn, run_id)
+            if round_no is None:
+                round_no = run.current_round
+            elif round_no != run.current_round:
+                raise StoreError(
+                    f"round {round_no} is not current (current is {run.current_round})",
+                    409,
+                    "stale_round",
+                )
             rnd = self._round(conn, run_id, round_no)
 
             if generation != run.generation:
@@ -358,9 +494,18 @@ class Store:
                     "out_of_order",
                 )
 
-            order = engine.decode_order(rnd.order_blob)
-            expected = engine.rank_samples(
-                order, rnd.global_batch, run.process_count, step, rank
+            # Decode only this rank's window instead of the whole round; a
+            # large round would otherwise be re-decoded on every ack.
+            lo, hi = engine.slot_window(
+                rnd.total_samples, rnd.global_batch, step, rank, run.process_count
+            )
+            expected = engine.rank_samples_from(
+                rnd.total_samples,
+                engine.windowed_slot_reader(rnd.order_blob, lo, hi),
+                rnd.global_batch,
+                run.process_count,
+                step,
+                rank,
             )
             if samples is not None:
                 received = [None if s is None else int(s) for s in samples]

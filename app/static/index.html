@@ -117,12 +117,16 @@
       <button id="ackBtn" disabled>确认当前批</button>
     </div>
     <div class="hint">
-      “预取”拉取各 rank 的样本编号；“确认”让所有 rank 按顺序提交。末批补位编号不计入训练。
+      “预取”拉取各 rank 的样本编号；“确认”只提交当前表格里显示的那一批，并且会带上它的轮次 / 世代 / 进程数。末批补位编号不计入训练。
     </div>
     <div class="row" style="margin-top:8px">
       <button id="nextRoundBtn" disabled>下一轮</button>
       <button class="danger" id="resetBtn" disabled>重置进度</button>
     </div>
+    <div class="row" style="margin-top:8px">
+      <button id="refreshBtn" disabled>刷新分配表</button>
+    </div>
+    <div class="hint" id="planIdentity">分配表尚未载入。</div>
   </section>
 
   <!-- ---------------- right: dashboard ---------------- -->
@@ -181,9 +185,9 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let current = null;      // last run payload
-let lastPlan = null;     // last /plan payload
-let prefetched = null;   // prefetch snapshot for the next step
+let current = null;      // last run payload (may lag behind the server)
+let lastPlan = null;     // plan currently rendered in the table
+let busy = false;        // serialises UI operations that mutate the run
 
 const fmt = (v) => (v === null || v === undefined ? "–" : v);
 const padCell = (v) => (v === null ? '<span class="pad">补位</span>' : v);
@@ -193,7 +197,7 @@ function toast(msg, kind = "") {
   el.className = "toast show " + kind;
   el.textContent = msg;
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => (el.className = "toast " + kind), 3200);
+  toast._t = setTimeout(() => (el.className = "toast " + kind), 3600);
 }
 
 async function api(path, options = {}) {
@@ -238,11 +242,28 @@ function syncCountOptions(keep) {
 
 $("gb").addEventListener("input", () => syncCountOptions());
 
+/* ---- plan identity: every visible plan is tagged with the state it came from */
+function planKey(p) {
+  return `round ${p.round_no} · gen ${p.generation} · ${p.process_count} 进程`;
+}
+
+function adoptRun(run) {
+  current = run;
+  renderRun();
+}
+
 async function refresh() {
   if (!current) return;
-  current = await api(`/api/runs/${current.run_id}`);
-  renderRun();
-  await loadPlan();
+  adoptRun(await api(`/api/runs/${current.run_id}`));
+  // If the state moves again between the run read and the plan read, the
+  // returned plan is dropped; retry once with the newer state, then give up
+  // and show the table as invalid rather than mixing two states.
+  let ok = await loadPlan().catch(() => false);
+  if (!ok) {
+    adoptRun(await api(`/api/runs/${current.run_id}`));
+    ok = await loadPlan().catch(() => false);
+  }
+  if (!ok) clearPlan("分配表已失效，请刷新后重新确认。");
   await loadOrder();
 }
 
@@ -266,23 +287,73 @@ function renderRun() {
   $("ackBtn").disabled = r.round_complete;
   $("nextRoundBtn").disabled = !r.round_complete;
   $("resetBtn").disabled = false;
+  $("refreshBtn").disabled = false;
+}
+
+/* Load a plan, pinning it to the run state we are about to display. If the
+   server has already moved on (generation/round switched), the caller gets a
+   409 and can refresh instead of showing a mixture. */
+async function fetchPlan(start, num) {
+  const q = new URLSearchParams({
+    start_step: String(start),
+    num_steps: String(num),
+    generation: String(current.generation),
+    process_count: String(current.process_count),
+    round_no: String(current.current_round),
+  });
+  return api(`/api/runs/${current.run_id}/plan?${q.toString()}`);
+}
+
+/* A plan may only replace the table if it still describes the run state on
+   screen. This drops a late response that was in flight while a switch or a
+   round change landed, so the old assignment cannot overwrite the new one. */
+function planMatchesCurrent(p) {
+  return (
+    !!current && !!p &&
+    p.run_id === current.run_id &&
+    p.round_no === current.current_round &&
+    p.generation === current.generation &&
+    p.process_count === current.process_count &&
+    p.global_batch === current.global_batch
+  );
+}
+
+function applyPlan(p) {
+  if (!planMatchesCurrent(p)) return false;
+  lastPlan = p;
+  renderPlan();
+  return true;
 }
 
 async function loadPlan() {
-  const gb = current.global_batch;
-  const total = current.total_samples;
+  if (!current) return false;
   const steps = current.steps_total;
   const start = current.confirmed_steps;
-  const num = Math.min(6, steps - start) || 1;
-  lastPlan = await api(`/api/runs/${current.run_id}/plan?start_step=${start}&num_steps=${num}`);
-  renderPlan();
+  const p = current.round_complete
+    ? // Keep showing the tail of the finished round for context.
+      await fetchPlan(Math.max(0, steps - 6), 6)
+    : await fetchPlan(start, Math.min(6, steps - start) || 1);
+  return applyPlan(p);
+}
+
+function clearPlan(message) {
+  lastPlan = null;
+  $("planTable").querySelector("tbody").innerHTML = "";
+  $("planEmpty").style.display = "block";
+  $("planEmpty").textContent = message || "分配表已失效，请刷新后重新确认。";
+  $("planIdentity").textContent = "分配表已失效，等待刷新。";
 }
 
 function renderPlan() {
   const p = lastPlan;
+  if (!p) return clearPlan("分配表已失效，请刷新后重新确认。");
+  $("planEmpty").textContent = "创建或载入轮次后显示预取计划。";
   const tbody = $("planTable").querySelector("tbody");
   tbody.innerHTML = "";
   $("planEmpty").style.display = p.steps.length ? "none" : "block";
+  $("planIdentity").textContent = p.steps.length
+    ? `表格对应 ${planKey(p)} · 已确认 ${p.confirmed_steps}/${p.steps_total} 步 · 确认只提交这张表里的分片。`
+    : `分配表尚未载入（${planKey(p)}）。`;
   if (!p.steps.length) return;
 
   for (const step of p.steps) {
@@ -325,6 +396,12 @@ async function loadOrder() {
     (o.size > o.samples.length ? `（仅显示前 ${o.samples.length} 个）` : "");
 }
 
+async function withBusy(fn) {
+  if (busy) return false;
+  busy = true;
+  try { await fn(); return true; } finally { busy = false; }
+}
+
 async function createRun() {
   const total = parseInt($("total").value, 10);
   const seed = parseInt($("seed").value, 10);
@@ -335,65 +412,101 @@ async function createRun() {
   if (!(gb >= 1)) return toast("全局批大小须 ≥ 1", "err");
   if (gb % pc !== 0) return toast(`进程数 ${pc} 不能整除全局批大小 ${gb}`, "err");
   try {
-    current = await api("/api/runs", {
+    const run = await api("/api/runs", {
       method: "POST",
       body: JSON.stringify({ total_samples: total, seed, global_batch: gb, process_count: pc }),
     });
-    prefetched = null;
-    renderRun();
+    clearPlan("正在载入分配表…");
+    adoptRun(run);
     await loadPlan();
     await loadOrder();
-    toast(`已创建 run ${current.run_id}`, "ok");
+    toast(`已创建 run ${run.run_id}`, "ok");
   } catch (e) { toast(e.message, "err"); }
+}
+
+/* The plan a confirmation is allowed to use: whatever is on screen, tagged
+   with the exact round / generation / process count it was built for. */
+function displayedStepPlan(step) {
+  if (!lastPlan || !lastPlan.steps.length) return null;
+  const found = lastPlan.steps.find((s) => s.step === step && !s.confirmed);
+  return found ? { plan: lastPlan, step: found } : null;
 }
 
 async function prefetch() {
   if (!current) return;
   try {
     const step = current.next_step;
-    const plan = await api(`/api/runs/${current.run_id}/plan?start_step=${step}&num_steps=1`);
-    prefetched = { step, plan: plan.steps[0], generation: current.generation };
-    lastPlan = plan;
-    renderPlan();
-    toast(`已预取 step ${step}（${current.process_count} 个 rank）`, "ok");
-  } catch (e) { toast(e.message, "err"); }
+    if (step === null) return toast("本轮已全部确认", "err");
+    const plan = await fetchPlan(step, 1);
+    if (!applyPlan(plan)) {
+      return toast("预取期间分配表已更新，已丢弃旧结果，请重新预取", "err");
+    }
+    toast(`已预取 step ${step}（${plan.process_count} 个 rank，gen ${plan.generation}）`, "ok");
+  } catch (e) {
+    await handleMaybeStale(e, "预取");
+  }
 }
 
 async function ackStep() {
-  if (!current) return;
+  if (!current) return toast("尚未载入轮次", "err");
   const step = current.next_step;
   if (step === null) return toast("本轮已全部确认", "err");
-  const gen = current.generation;
-  const pc = current.process_count;
-  try {
-    // Confirm exactly what is displayed: fetch the plan for this step unless
-    // the prefetch already covers it, then replay every rank in order.
-    let plan = prefetched && prefetched.step === step ? prefetched.plan : null;
-    if (!plan) {
-      const body = await api(`/api/runs/${current.run_id}/plan?start_step=${step}&num_steps=1`);
-      plan = body.steps[0];
+
+  // Submit only the plan that is on screen, with the identity it was built
+  // for. If it is missing or already covers this step, refresh and let the
+  // operator confirm again instead of quietly swapping in another plan.
+  let source = displayedStepPlan(step);
+  if (!source) {
+    try {
+      const p = await fetchPlan(step, 1);
+      if (!applyPlan(p)) {
+        return toast("分配表已在确认期间更新，请重新确认", "err");
+      }
+      source = planMatchesCurrent(p) && p.steps.length
+        ? { plan: p, step: p.steps[0] }
+        : null;
+    } catch (e) {
+      return handleMaybeStale(e, "确认");
     }
-    for (const rk of plan.ranks) {
+  }
+  if (!source) return toast("当前分配表没有未确认的步骤，请刷新", "err");
+
+  const p = source.plan;
+  const st = source.step;
+  try {
+    for (const rk of st.ranks) {
       await api(`/api/runs/${current.run_id}/confirm`, {
         method: "POST",
         body: JSON.stringify({
-          generation: gen, process_count: pc, step, rank: rk.rank,
+          generation: p.generation,
+          process_count: p.process_count,
+          round_no: p.round_no,
+          step: st.step,
+          rank: rk.rank,
           samples: rk.samples,
         }),
       });
     }
     await refresh();
-    prefetched = null;
-    toast(`step ${step} 已被全部 rank 确认，进度推进`, "ok");
+    toast(`step ${st.step} 已被全部 rank 确认（${planKey(p)}），进度推进`, "ok");
   } catch (e) {
-    // A stale-group rejection is expected after switching; surface it plainly.
-    if (e.body && e.body.reason === "stale_generation") {
-      toast("该确认来自已被替换的进程组，已拒绝；进度保持不变", "err");
-    } else {
-      toast(e.message, "err");
-    }
-    await refresh().catch(() => {});
+    await handleMaybeStale(e, "确认");
   }
+}
+
+/* One place to react to a plan that no longer matches the server. */
+async function handleMaybeStale(e, action) {
+  const reason = e.body && e.body.reason;
+  if (reason === "stale_generation" || reason === "stale_process_count" ||
+      reason === "stale_round" || reason === "sample_mismatch" ||
+      reason === "out_of_order") {
+    clearPlan(`${action}所用的计划已失效（${reason}），已刷新分配表，请重新确认。`);
+    toast(`${action}所用的计划已失效（${reason}），已刷新分配表，请重新确认`, "err");
+    try { await refresh(); } catch { /* keep the invalidated view */ }
+    return;
+  }
+  toast(e.message, "err");
+  await refresh().catch(() => {});
 }
 
 async function switchProcess() {
@@ -401,45 +514,76 @@ async function switchProcess() {
   const pc = parseInt($("pc").value, 10);
   if (pc === current.process_count) return toast("进程数未变化");
   try {
-    const before = current.confirmed_steps;
-    current = await api(`/api/runs/${current.run_id}/switch`, {
+    // Drop any plan built for the old group so it can never be submitted.
+    clearPlan("正在切换进程数…");
+    const run = await api(`/api/runs/${current.run_id}/switch`, {
       method: "POST",
-      body: JSON.stringify({ process_count: pc, generation: current.generation }),
+      body: JSON.stringify({
+        process_count: pc,
+        generation: current.generation,
+        round_no: current.current_round,
+      }),
     });
-    renderRun();
-    await loadPlan();
-    toast(`已切换到 ${pc} 进程，从 step ${current.confirmed_steps} 接续`, "ok");
-  } catch (e) { toast(e.message, "err"); }
+    adoptRun(run);
+    if (!(await loadPlan())) {
+      clearPlan("切换后分配表已再次变化，请刷新后重新确认。");
+      return toast("切换期间分配表已变化，请刷新后重新确认", "err");
+    }
+    toast(`已切换到 ${pc} 进程，从 step ${run.confirmed_steps} 接续（gen ${run.generation}）`, "ok");
+  } catch (e) {
+    await handleMaybeStale(e, "切换进程数");
+    if (current) $("pc").value = current.process_count;
+    throw e;
+  }
+  return true;
 }
 
 async function nextRound() {
   try {
-    current = await api(`/api/runs/${current.run_id}/next-round`, { method: "POST" });
-    renderRun();
-    await loadPlan();
+    clearPlan("正在生成下一轮…");
+    const run = await api(`/api/runs/${current.run_id}/next-round`, {
+      method: "POST",
+      body: JSON.stringify({ generation: current.generation, round_no: current.current_round }),
+    });
+    adoptRun(run);
+    if (!(await loadPlan())) {
+      clearPlan("换轮后分配表已再次变化，请刷新后重新确认。");
+      return toast("换轮期间分配表已变化，请刷新后重新确认", "err");
+    }
     await loadOrder();
-    toast(`已进入第 ${current.current_round} 轮`, "ok");
-  } catch (e) { toast(e.message, "err"); }
+    toast(`已进入第 ${run.current_round} 轮（gen ${run.generation}）`, "ok");
+  } catch (e) {
+    await handleMaybeStale(e, "换轮");
+    throw e;
+  }
 }
 
 async function resetRun() {
   try {
-    current = await api(`/api/runs/${current.run_id}/reset`, { method: "POST" });
-    renderRun();
+    clearPlan("正在重置进度…");
+    const run = await api(`/api/runs/${current.run_id}/reset`, { method: "POST" });
+    adoptRun(run);
     await loadPlan();
     toast("已重置进度到 step 0", "ok");
   } catch (e) { toast(e.message, "err"); }
 }
 
 // Switching the process count applies immediately once a run is loaded.
-$("pc").addEventListener("change", () => {
-  if (current && parseInt($("pc").value, 10) !== current.process_count) switchProcess();
+$("pc").addEventListener("change", async () => {
+  if (!current) return;
+  if (parseInt($("pc").value, 10) === current.process_count) return;
+  // Do not leave the select showing a value the server did not accept.
+  if (!(await withBusy(switchProcess)) && current) {
+    $("pc").value = current.process_count;
+  }
 });
-$("createBtn").addEventListener("click", createRun);
-$("prefetchBtn").addEventListener("click", prefetch);
-$("ackBtn").addEventListener("click", ackStep);
-$("nextRoundBtn").addEventListener("click", nextRound);
-$("resetBtn").addEventListener("click", resetRun);
+const swallow = (fn) => () => withBusy(fn).catch(() => {});
+$("createBtn").addEventListener("click", swallow(createRun));
+$("prefetchBtn").addEventListener("click", swallow(prefetch));
+$("ackBtn").addEventListener("click", swallow(ackStep));
+$("nextRoundBtn").addEventListener("click", swallow(nextRound));
+$("resetBtn").addEventListener("click", swallow(resetRun));
+$("refreshBtn").addEventListener("click", swallow(refresh));
 
 syncCountOptions(8);
 </script>

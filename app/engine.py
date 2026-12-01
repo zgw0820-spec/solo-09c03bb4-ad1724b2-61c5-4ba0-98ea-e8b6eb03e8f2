@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import sys
 from array import array
+from collections.abc import Callable
 
 Sample = int | None
 
@@ -69,6 +70,28 @@ def decode_order(blob: bytes) -> list[int]:
     return arr.tolist()
 
 
+def decode_range(blob: bytes, start: int, count: int) -> list[int]:
+    """Decode only ``count`` ids starting at ``start``.
+
+    A round can hold tens of millions of ids; a plan or preview only needs a
+    few batches, so materialising the whole permutation just to slice it is
+    both slow and memory hungry.  The blob is sliced before decoding, so only
+    the requested window is ever built into Python ints.
+    """
+    if count <= 0:
+        return []
+    total = len(blob) // 8  # encoded as int64
+    lo = max(0, min(start, total))
+    hi = max(lo, min(start + count, total))
+    if hi <= lo:
+        return []
+    arr = array("q")
+    arr.frombytes(blob[lo * 8 : hi * 8])
+    if sys.byteorder == "big":
+        arr.byteswap()
+    return arr.tolist()
+
+
 def order_digest(blob: bytes) -> str:
     return hashlib.sha256(blob).hexdigest()
 
@@ -103,6 +126,42 @@ def rank_samples(
     return shard_slots(batch_slots(order, global_batch, step), process_count)[rank]
 
 
+def windowed_slot_reader(blob: bytes, lo: int, hi: int) -> Callable[[int], Sample]:
+    """``slot_at`` reader for global slots ``[lo, hi)``, ``None`` elsewhere."""
+    window = decode_range(blob, lo, max(0, hi - lo))
+
+    def slot_at(offset: int) -> Sample:
+        index = offset - lo
+        if index < 0 or index >= len(window):
+            return None
+        return window[index]
+
+    return slot_at
+
+
+def slot_window(total_samples: int, global_batch: int, step: int, rank: int, process_count: int) -> tuple[int, int]:
+    """Global slot range ``[lo, hi)`` that rank ``rank`` trains on in ``step``."""
+    width = global_batch // process_count
+    lo = step * global_batch + rank * width
+    return lo, min(lo + width, total_samples)
+
+
+def rank_samples_from(
+    total_samples: int,
+    slot_at: Callable[[int], Sample],
+    global_batch: int,
+    process_count: int,
+    step: int,
+    rank: int,
+) -> list[Sample]:
+    """Same as :func:`rank_samples`, reading slots through ``slot_at``."""
+    lo, hi = slot_window(total_samples, global_batch, step, rank, process_count)
+    width = global_batch // process_count
+    samples = [slot_at(offset) for offset in range(lo, hi)]
+    samples.extend([None] * (width - len(samples)))
+    return samples
+
+
 def build_plan(
     order: list[int],
     global_batch: int,
@@ -113,11 +172,44 @@ def build_plan(
 ) -> list[dict]:
     """Per-rank assignment for ``num_steps`` consecutive steps."""
     total = len(order)
-    steps = steps_for(total, global_batch)
+
+    def slot_at(offset: int) -> Sample:
+        return order[offset] if 0 <= offset < total else None
+
+    return build_plan_from(
+        total,
+        slot_at,
+        global_batch,
+        process_count,
+        start_step,
+        num_steps,
+        confirmed_steps,
+    )
+
+
+def build_plan_from(
+    total_samples: int,
+    slot_at: Callable[[int], Sample],
+    global_batch: int,
+    process_count: int,
+    start_step: int,
+    num_steps: int,
+    confirmed_steps: int,
+) -> list[dict]:
+    """Same as :func:`build_plan`, but reads slots through ``slot_at``.
+
+    ``slot_at(i)`` returns the sample at global slot ``i`` (``None`` for
+    padding).  Callers such as the API pass a ranged decoder, so a plan for a
+    few batches does not decode the whole round.
+    """
+    steps = steps_for(total_samples, global_batch)
     last = min(start_step + num_steps, steps)
     plan: list[dict] = []
     for step in range(start_step, last):
-        slots = batch_slots(order, global_batch, step)
+        slots = [
+            slot_at(offset)
+            for offset in range(step * global_batch, (step + 1) * global_batch)
+        ]
         shards = shard_slots(slots, process_count)
         width = len(shards[0]) if shards else 0
         plan.append(

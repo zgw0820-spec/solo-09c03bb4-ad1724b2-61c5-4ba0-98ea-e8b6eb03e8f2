@@ -68,3 +68,57 @@ def test_order_roundtrip_encoding():
     blob = engine.encode_order(order)
     assert engine.decode_order(blob) == order
     assert len(engine.order_digest(blob)) == 64
+
+
+def test_windowed_decode_matches_full_decode():
+    order = engine.generate_order(1234, 99)
+    blob = engine.encode_order(order)
+    for start, count in [(0, 16), (7, 64), (1200, 100), (5000, 10)]:
+        assert engine.decode_range(blob, start, count) == order[
+            start : start + count
+        ]
+
+
+def test_rank_samples_from_matches_full_decode():
+    order = engine.generate_order(53, 7)
+    blob = engine.encode_order(order)
+    for pc in (1, 2, 4, 8):
+        for step in range(engine.steps_for(53, 8)):
+            for rank in range(pc):
+                lo, hi = engine.slot_window(53, 8, step, rank, pc)
+                got = engine.rank_samples_from(
+                    53,
+                    engine.windowed_slot_reader(blob, lo, hi),
+                    8,
+                    pc,
+                    step,
+                    rank,
+                )
+                want = engine.rank_samples(order, 8, pc, step, rank)
+                assert got == want, (pc, step, rank, got, want)
+
+
+def test_build_plan_from_matches_build_plan():
+    order = engine.generate_order(53, 7)
+    blob = engine.encode_order(order)
+    for start, count in [(0, 1), (0, 7), (3, 2), (6, 3)]:
+        lo = start * 8
+        hi = min(53, (start + count) * 8)
+        reader = engine.windowed_slot_reader(blob, lo, hi)
+        got = engine.build_plan_from(53, reader, 8, 4, start, count, 0)
+        want = engine.build_plan(order, 8, 4, start, count, 0)
+        assert got == want
+
+
+def test_build_plan_from_last_step_pads_outside_window():
+    order = engine.generate_order(53, 7)
+    blob = engine.encode_order(order)
+    step = engine.steps_for(53, 8) - 1
+    lo = step * 8
+    hi = min(53, (step + 1) * 8)
+    reader = engine.windowed_slot_reader(blob, lo, hi)
+    got = engine.build_plan_from(53, reader, 8, 2, step, 1, 0)
+    want = engine.build_plan(order, 8, 2, step, 1, 0)
+    assert got == want
+    flat = [v for rk in got[0]["ranks"] for v in rk["samples"]]
+    assert flat.count(None) == engine.padding_for_step(53, 8, step)
